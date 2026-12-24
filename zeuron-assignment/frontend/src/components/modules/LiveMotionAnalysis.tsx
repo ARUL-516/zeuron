@@ -30,6 +30,7 @@ interface LiveMotionAnalysisProps {
   session: SessionSummaryDTO | null;
   latestFrame: FrameResultDTO | null;
   diagnostics: DiagnosticsDTO | null;
+  onLiveFrame?: (frame: FrameResultDTO) => void;
   onSessionUpdated: () => Promise<void>;
 }
 
@@ -53,6 +54,7 @@ export function LiveMotionAnalysis({
   session,
   latestFrame,
   diagnostics,
+  onLiveFrame,
   onSessionUpdated,
 }: LiveMotionAnalysisProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -179,7 +181,7 @@ export function LiveMotionAnalysis({
       setCameraStatus("permission_granted");
       await refreshCameraList();
       setStatusMsg(
-        "Local webcam preview active. Real-time pose inference stays 100% local: send extracted PoseFrames to WebSocket /api/sessions/{id}/live or upload an MP4/MOV/JSONL file. No fake landmarks are generated."
+        "Live webcam pose inference active (100% local MediaPipe). Joint angles & 33-point skeleton update in real time."
       );
     } catch (err) {
       const info = classifyCameraError(err);
@@ -293,6 +295,127 @@ export function LiveMotionAnalysis({
   const mp = diagnostics?.mediapipe;
   const webcamActive = cameraStatus === "permission_granted";
   const camBadge = CAMERA_BADGE_MAP[cameraStatus];
+
+  useEffect(() => {
+    const videoEl = videoRef.current;
+    if (webcamActive && videoEl && streamRef.current) {
+      if (videoEl.srcObject !== streamRef.current) {
+        videoEl.srcObject = streamRef.current;
+      }
+      void videoEl.play().catch(() => {
+        // Ignore autoplay promise rejections if browser blocks before user gesture
+      });
+    }
+  }, [webcamActive]);
+
+  useEffect(() => {
+    if (!webcamActive || !session?.session_id) return;
+
+    const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${wsProto}//${window.location.host}/api/sessions/${session.session_id}/live-webcam`;
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = "arraybuffer";
+
+    const captureCanvas = document.createElement("canvas");
+    const captureCtx = captureCanvas.getContext("2d");
+
+    let cancelled = false;
+    let rafId = 0;
+    let inFlight = false;
+    let lastSentAt = 0;
+    let processedCount = 0;
+
+    ws.onmessage = (event) => {
+      inFlight = false;
+      try {
+        const data = JSON.parse(event.data) as FrameResultDTO & { error?: string };
+        if (data.error) {
+          setErrorMsg(data.error);
+          return;
+        }
+        onLiveFrame?.(data);
+        processedCount += 1;
+        if (processedCount % 15 === 0) {
+          void onSessionUpdated();
+        }
+      } catch {
+        // ignore malformed message
+      }
+    };
+
+    ws.onerror = () => {
+      inFlight = false;
+      if (!cancelled) {
+        setErrorMsg("Live webcam WebSocket connection failed. Restart the backend server and refresh the page.");
+      }
+    };
+
+    const tick = (now: number) => {
+      if (cancelled) return;
+      rafId = requestAnimationFrame(tick);
+
+      const videoEl = videoRef.current;
+      if (
+        !videoEl ||
+        !captureCtx ||
+        ws.readyState !== WebSocket.OPEN ||
+        inFlight ||
+        now - lastSentAt < 66 ||
+        videoEl.readyState < 2 ||
+        videoEl.videoWidth === 0 ||
+        videoEl.videoHeight === 0
+      ) {
+        return;
+      }
+
+      const targetW = Math.min(480, videoEl.videoWidth);
+      const targetH = Math.round((targetW / videoEl.videoWidth) * videoEl.videoHeight);
+      if (captureCanvas.width !== targetW || captureCanvas.height !== targetH) {
+        captureCanvas.width = targetW;
+        captureCanvas.height = targetH;
+      }
+
+      captureCtx.drawImage(videoEl, 0, 0, targetW, targetH);
+      inFlight = true;
+      lastSentAt = now;
+
+      captureCanvas.toBlob(
+        (blob) => {
+          if (!blob || cancelled || ws.readyState !== WebSocket.OPEN) {
+            inFlight = false;
+            return;
+          }
+          void blob
+            .arrayBuffer()
+            .then((buf) => {
+              if (!cancelled && ws.readyState === WebSocket.OPEN) {
+                ws.send(buf);
+              } else {
+                inFlight = false;
+              }
+            })
+            .catch(() => {
+              inFlight = false;
+            });
+        },
+        "image/jpeg",
+        0.75
+      );
+    };
+
+    rafId = requestAnimationFrame(tick);
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close();
+      }
+      if (processedCount > 0) {
+        void onSessionUpdated();
+      }
+    };
+  }, [webcamActive, session?.session_id, onLiveFrame, onSessionUpdated]);
 
   const mpBadgeLabel = !mp
     ? "Checking MediaPipe"
@@ -519,7 +642,7 @@ export function LiveMotionAnalysis({
                 autoPlay
                 playsInline
                 muted
-                className="w-full max-h-64 object-cover rounded-md border border-slate-800 bg-black"
+                className="w-full max-h-[420px] object-contain rounded-md border border-slate-800 bg-black"
               />
             )}
             <SkeletonCanvas frame={latestFrame} width={720} height={420} />
@@ -593,12 +716,19 @@ export function LiveMotionAnalysis({
               ) : latestFrame.invalid_landmarks.length === 0 ? (
                 <Badge variant="teal">All tracked joints valid</Badge>
               ) : (
-                <div className="flex flex-wrap gap-1">
-                  {latestFrame.invalid_landmarks.map((name) => (
-                    <Badge key={name} variant="red">
-                      {name}
-                    </Badge>
-                  ))}
+                <div className="space-y-2">
+                  {!latestFrame.tracking_valid && (
+                    <p className="text-[11px] text-amber-300/90">
+                      Lower body out of frame — step back so hips, knees, and ankles are visible for Knee/Hip angles. Visible upper-body angles (e.g. Elbows) still update.
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-1">
+                    {latestFrame.invalid_landmarks.map((name) => (
+                      <Badge key={name} variant="red">
+                        {name}
+                      </Badge>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

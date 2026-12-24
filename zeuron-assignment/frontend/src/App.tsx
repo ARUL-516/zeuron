@@ -288,6 +288,7 @@ export default function App() {
               session={activeSession}
               latestFrame={metrics}
               diagnostics={diagnostics}
+              onLiveFrame={setMetrics}
               onSessionUpdated={refreshAll}
             />
           )}

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -204,6 +206,86 @@ async def live_stream(websocket: WebSocket, session_id: str) -> None:
     except Exception as exc:
         await websocket.send_json({"error": str(exc)})
         await websocket.close(code=1011)
+
+
+@app.websocket("/api/sessions/{session_id}/live-webcam")
+async def live_webcam_stream(websocket: WebSocket, session_id: str) -> None:
+    """Receive binary JPEG webcam frames, run local MediaPipe PoseLandmarker, and return FrameResultDTO."""
+    try:
+        service.get_session(session_id)
+    except KeyError:
+        await websocket.close(code=4404, reason="Unknown session_id")
+        return
+
+    mp_status = service.get_mediapipe_status()
+    if not mp_status.dependencies_installed or not mp_status.model_valid:
+        await websocket.accept()
+        await websocket.send_json({
+            "error": mp_status.model_error or "Local MediaPipe dependencies or .task model missing."
+        })
+        await websocket.close(code=1011)
+        return
+
+    import cv2  # type: ignore[import-not-found]
+    import mediapipe as mp  # type: ignore[import-not-found]
+    import numpy as np
+    from mediapipe.tasks import python as mp_python  # type: ignore[import-not-found]
+    from mediapipe.tasks.python import vision  # type: ignore[import-not-found]
+    from adapters.mediapipe_video_runner import mediapipe_result_to_pose_frame
+
+    opts = vision.PoseLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=mp_status.configured_model_path),
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=1,
+    )
+    landmarker = vision.PoseLandmarker.create_from_options(opts)
+    await websocket.accept()
+
+    start_ms = int(time.monotonic() * 1000)
+    last_ts_ms = -1
+    frame_idx = 0
+
+    def _process_jpeg(raw_bytes: bytes, ts_ms: int, idx: int) -> dict[str, Any] | None:
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None:
+            return None
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        h, w = rgb.shape[:2]
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        mp_result = landmarker.detect_for_video(mp_image, ts_ms)
+        pose_frame = mediapipe_result_to_pose_frame(
+            mp_result,
+            timestamp_ms=ts_ms,
+            frame_id=idx,
+            image_width=w,
+            image_height=h,
+        )
+        res = service.ingest_pose_frame(session_id, pose_frame, source_type="live_webcam")
+        return res.model_dump()
+
+    try:
+        while True:
+            raw_bytes = await websocket.receive_bytes()
+            now_ms = int(time.monotonic() * 1000) - start_ms
+            ts_ms = now_ms if now_ms > last_ts_ms else last_ts_ms + 1
+            last_ts_ms = ts_ms
+            idx = frame_idx
+            frame_idx += 1
+
+            payload = await asyncio.to_thread(_process_jpeg, raw_bytes, ts_ms, idx)
+            if payload is not None:
+                await websocket.send_json(payload)
+    except WebSocketDisconnect:
+        return
+    except Exception as exc:
+        try:
+            await websocket.send_json({"error": str(exc)})
+            await websocket.close(code=1011)
+        except Exception:
+            pass
+    finally:
+        landmarker.close()
 
 
 @app.get("/api/sessions/{session_id}/metrics", response_model=FrameResultDTO | None)

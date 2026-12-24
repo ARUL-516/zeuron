@@ -53,6 +53,8 @@ from benchmarks.run_benchmark import (
 from biomechanics.angle_calculator import (
     compute_angle_2d,
     compute_angle_3d,
+    compute_joint_angles,
+    to_flexion_angles,
 )
 from biomechanics.kinematics import compute_vertical_velocity
 from biomechanics.models import JointAngles, Landmark, PoseFrame
@@ -663,6 +665,24 @@ class MotionLabService:
         invalid_landmarks = sorted(
             name for name, valid in processed.joint_validity.items() if not valid
         )
+        effective_angles = out.angles
+        effective_flexion = out.flexion_angles
+        if not out.tracking_valid and processed.joints:
+            use_3d_partial = processed.has_valid_world_landmarks and session.pipeline.coord_mode in (
+                "auto",
+                "world_3d",
+            )
+            partial_joints = processed.world_joints if use_3d_partial else processed.joints
+            partial_validity = processed.world_joint_validity if use_3d_partial else processed.joint_validity
+            effective_angles = compute_joint_angles(
+                partial_joints,
+                use_3d=use_3d_partial,
+                image_width=processed.image_width,
+                image_height=processed.image_height,
+                joint_validity=partial_validity,
+                as_flexion=False,
+            )
+            effective_flexion = to_flexion_angles(effective_angles)
         result = FrameResultDTO(
             timestamp_ms=out.timestamp_ms,
             frame_id=out.frame_id,
@@ -675,8 +695,8 @@ class MotionLabService:
             in_air=out.in_air,
             squat_count=out.squat_count,
             jump_count=out.jump_count,
-            angles=_angles_to_dto(out.angles),
-            flexion_angles=_angles_to_dto(out.flexion_angles),
+            angles=_angles_to_dto(effective_angles),
+            flexion_angles=_angles_to_dto(effective_flexion),
             metrics=FrameMetricsDTO(
                 leg_extension=_clean_float(out.metrics.leg_extension),
                 vertical_velocity=round(out.metrics.vertical_velocity, 4),
